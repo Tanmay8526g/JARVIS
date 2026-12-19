@@ -63,8 +63,9 @@ def test_model_prompt_only_when_cache_is_empty(monkeypatch):
     assert stt.ensure_model(lambda prompt: False) is False
 
 
-def test_stereo_is_averaged_and_resampled():
-    """Native stereo becomes mono 16 kHz audio."""
+def test_stereo_is_averaged_and_resampled(monkeypatch):
+    """The explicitly selected average strategy becomes mono 16 kHz audio."""
+    monkeypatch.setattr(config, "STT_CHANNEL_STRATEGY", "average")
     samples = audio.np.zeros((48000, 2), dtype="float32")
     samples[:, 0] = 1.0
     result = audio._mono_resample(samples, 48000)
@@ -114,13 +115,199 @@ def test_four_channel_analysis_and_empty_silence():
 
 
 def test_channel_selection_strategies_and_invalid_value():
-    """Average remains the default and loudest selects the highest RMS channel."""
-    samples = audio.np.array([[0.8, 0.1], [-0.8, -0.1]], dtype="float32")
-    assert audio.select_mono(samples, "average").tolist() == pytest.approx([0.45, -0.45])
+    """Average remains available and loudest ignores effectively silent channels."""
+    samples = audio.np.array(
+        [[0.8, 0.1, 0.0005, 0.0], [-0.8, -0.1, -0.0005, 0.0]],
+        dtype="float32",
+    )
+    assert audio.select_mono(samples, "average").tolist() == pytest.approx([0.225125, -0.225125])
     assert audio.select_mono(samples, "loudest").tolist() == pytest.approx([0.8, -0.8])
     assert audio.select_mono(audio.np.array([0.2, -0.2], dtype="float32"), "loudest").tolist() == pytest.approx([0.2, -0.2])
+    assert audio.select_mono(audio.np.zeros((3, 4), dtype="float32"), "loudest").tolist() == [0.0, 0.0, 0.0]
     with pytest.raises(ValueError, match="Invalid channel strategy"):
         audio.select_mono(samples, "invalid")
+
+
+def test_loudest_channel_is_selected_before_speech_gate(monkeypatch):
+    """Averaging quiet channels would miss the gate; loudest selection starts recording."""
+    clock = {"value": 0.0}
+    streams = []
+
+    class Stream:
+        """Return one live four-channel block followed by silence."""
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+            streams.append(self)
+
+        def start(self):
+            """Start the fake stream."""
+
+        def read(self, frames):
+            """Return two active and two effectively silent channels."""
+            self.calls += 1
+            clock["value"] += 0.1
+            if self.calls == 1:
+                data = audio.np.tile(
+                    audio.np.array([0.018, 0.017, 0.00001, 0.00001], dtype="float32"),
+                    (frames, 1),
+                )
+            else:
+                data = audio.np.zeros((frames, 4), dtype="float32")
+            return data, False
+
+        def stop(self):
+            """Stop the fake stream."""
+
+        def close(self):
+            """Close the fake stream."""
+
+    monkeypatch.setattr(config, "STT_ENABLED", True)
+    monkeypatch.setattr(config, "STT_CHANNEL_STRATEGY", "loudest")
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 0.1)
+    monkeypatch.setattr(config, "STT_SAVE_AUDIO", False)
+    monkeypatch.setattr(audio, "_device_info", lambda device_index: (16000, 4, "Synthetic"))
+    monkeypatch.setattr(audio.sd, "InputStream", Stream)
+    monkeypatch.setattr(audio.time, "monotonic", lambda: clock["value"])
+    monkeypatch.setattr(audio.tts, "is_speaking", lambda: False)
+
+    result = audio.record_audio(max_seconds=5, device_index=1)
+
+    assert streams[0].calls == 3
+    assert result.size == 4800
+    assert float(audio.np.max(audio.np.abs(result))) == pytest.approx(0.018)
+
+
+def _record_synthetic_levels(monkeypatch, levels, max_seconds=5):
+    """Run the recorder against four-channel 100 ms synthetic blocks."""
+    clock = {"value": 0.0}
+    streams = []
+
+    class Stream:
+        """Return configured loudness levels on channels zero and one."""
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+            streams.append(self)
+
+        def start(self):
+            """Start the fake stream."""
+
+        def read(self, frames):
+            """Return the next level, repeating the final level if needed."""
+            level = levels[min(self.calls, len(levels) - 1)]
+            self.calls += 1
+            clock["value"] += 0.1
+            data = audio.np.tile(
+                audio.np.array([level, level * 0.9, 0.00001, 0.00001], dtype="float32"),
+                (frames, 1),
+            )
+            return data, False
+
+        def stop(self):
+            """Stop the fake stream."""
+
+        def close(self):
+            """Close the fake stream."""
+
+    monkeypatch.setattr(config, "STT_ENABLED", True)
+    monkeypatch.setattr(config, "STT_CHANNEL_STRATEGY", "loudest")
+    monkeypatch.setattr(config, "STT_SAVE_AUDIO", False)
+    monkeypatch.setattr(audio, "_device_info", lambda device_index: (16000, 4, "Synthetic"))
+    monkeypatch.setattr(audio.sd, "InputStream", Stream)
+    monkeypatch.setattr(audio.time, "monotonic", lambda: clock["value"])
+    monkeypatch.setattr(audio.tts, "is_speaking", lambda: False)
+    samples = audio.record_audio(max_seconds=max_seconds, device_index=1)
+    return samples, streams[0].calls, audio.last_settings()
+
+
+def test_adaptive_noise_gate_stops_noisy_four_channel_recording(monkeypatch):
+    """A noisy room calibrates above its floor and stops after speech ends."""
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 0.2)
+    monkeypatch.setattr(config, "STT_NOISE_START_MULTIPLIER", 3.0)
+    monkeypatch.setattr(config, "STT_NOISE_STOP_MULTIPLIER", 1.5)
+
+    samples, calls, settings = _record_synthetic_levels(
+        monkeypatch,
+        [0.02, 0.021, 0.019, 0.1, 0.02, 0.02],
+    )
+
+    assert calls == 6
+    assert samples.size == 9600
+    assert settings["noise_floor"] == pytest.approx(0.02)
+    assert settings["speech_start_threshold"] == pytest.approx(0.06)
+    assert settings["silence_stop_threshold"] == pytest.approx(0.03)
+    assert settings["calibration_used"] is True
+    assert settings["stop_reason"] == "silence"
+
+
+def test_quiet_room_keeps_fixed_gate_thresholds(monkeypatch):
+    """A room quieter than the fixed threshold preserves the existing gate."""
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 0.2)
+    samples, calls, settings = _record_synthetic_levels(
+        monkeypatch,
+        [0.002, 0.002, 0.002, 0.02, 0.0, 0.0],
+    )
+
+    assert calls == 6
+    assert samples.size == 9600
+    assert settings["noise_floor"] == pytest.approx(0.002)
+    assert settings["speech_start_threshold"] == pytest.approx(0.01)
+    assert settings["silence_stop_threshold"] == pytest.approx(0.01)
+    assert settings["calibration_used"] is True
+    assert settings["stop_reason"] == "silence"
+
+
+def test_loud_start_falls_back_to_fixed_gate_thresholds(monkeypatch):
+    """Speech already present during calibration uses the original thresholds."""
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 0.2)
+    samples, calls, settings = _record_synthetic_levels(
+        monkeypatch,
+        [0.2, 0.02, 0.02, 0.0, 0.0],
+    )
+
+    assert calls == 5
+    assert samples.size == 8000
+    assert settings["noise_floor"] is None
+    assert settings["speech_start_threshold"] == pytest.approx(0.01)
+    assert settings["silence_stop_threshold"] == pytest.approx(0.01)
+    assert settings["calibration_used"] is False
+    assert settings["stop_reason"] == "silence"
+
+
+def test_zero_startup_blocks_retry_noise_calibration(monkeypatch):
+    """Zero-filled stream startup blocks are excluded from the noise estimate."""
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 0.2)
+    samples, calls, settings = _record_synthetic_levels(
+        monkeypatch,
+        [0.0, 0.0, 0.0005, 0.012, 0.018, 0.024, 0.1, 0.02, 0.02],
+    )
+
+    assert calls == 9
+    assert samples.size == 14400
+    assert settings["noise_floor"] == pytest.approx(0.018)
+    assert settings["speech_start_threshold"] == pytest.approx(0.054)
+    assert settings["silence_stop_threshold"] == pytest.approx(0.027)
+    assert settings["calibration_used"] is True
+    assert settings["stop_reason"] == "silence"
+
+
+def test_max_time_limit_still_stops_recording(monkeypatch):
+    """The adaptive gate cannot extend the configured hard recording limit."""
+    monkeypatch.setattr(config, "STT_SILENCE_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "STT_SILENCE_SECONDS", 1.0)
+    samples, calls, settings = _record_synthetic_levels(
+        monkeypatch,
+        [0.2],
+        max_seconds=0.35,
+    )
+
+    assert calls == 4
+    assert samples.size == 6400
+    assert settings["stop_reason"] == "max_time"
 
 
 def test_normalize_empty_and_silence(monkeypatch):
@@ -390,6 +577,42 @@ def test_transcript_never_enters_logs(caplog, monkeypatch):
     with caplog.at_level("INFO"):
         assert stt.transcribe([0.1]) == text
     assert text not in caplog.text
+
+
+def test_stt_exception_logs_type_and_message_without_transcript(caplog, monkeypatch):
+    """Transcription failures log their exception details, not input or transcript."""
+    class Model:
+        """Fake Whisper model that fails safely."""
+        def transcribe(self, audio_data, language=None, **kwargs):
+            """Raise a sanitized decoder error."""
+            raise RuntimeError("decoder failed")
+
+    monkeypatch.setattr(stt, "_MODEL", Model())
+    with caplog.at_level("ERROR", logger="jarvis"):
+        assert stt.transcribe([0.25]) == ""
+
+    assert "error_type=RuntimeError" in caplog.text
+    assert "error=decoder failed" in caplog.text
+    assert "0.25" not in caplog.text
+
+
+def test_zero_segments_log_audio_metrics_without_transcript(caplog, monkeypatch):
+    """An empty Whisper result logs duration, peak, and RMS but no audio text."""
+    class Model:
+        """Fake Whisper model that returns no segments."""
+        def transcribe(self, audio_data, language=None, **kwargs):
+            """Return an empty segment iterator."""
+            return iter(()), Mock()
+
+    monkeypatch.setattr(stt, "_MODEL", Model())
+    samples = audio.np.full(16000, 0.25, dtype="float32")
+    with caplog.at_level("WARNING", logger="jarvis"):
+        assert stt.transcribe(samples) == ""
+
+    assert "segments=0" in caplog.text
+    assert "duration=1.000s" in caplog.text
+    assert "peak=0.250000" in caplog.text
+    assert "rms=0.250000" in caplog.text
 
 
 def test_mic_debug_is_explicit_and_clears_transcript_state(capsys, monkeypatch):

@@ -13,8 +13,20 @@ from . import tts
 LOGGER = logging.getLogger("jarvis")
 SAMPLE_RATE = 16000
 CHANNELS = 1
+MIN_ACTIVE_CHANNEL_RMS = 1e-3
 _LAST_ERROR = ""
-_LAST_SETTINGS = {"sample_rate": SAMPLE_RATE, "channels": CHANNELS, "device_index": None, "device_name": "system default", "channel_analysis": []}
+_LAST_SETTINGS = {
+    "sample_rate": SAMPLE_RATE,
+    "channels": CHANNELS,
+    "device_index": None,
+    "device_name": "system default",
+    "channel_analysis": [],
+    "noise_floor": None,
+    "speech_start_threshold": config.STT_SILENCE_THRESHOLD,
+    "silence_stop_threshold": config.STT_SILENCE_THRESHOLD,
+    "calibration_used": False,
+    "stop_reason": "not_started",
+}
 _HIDDEN_DEVICE_WORDS = ("virtual", "stereo mix", "intelligo", "system virtual line", "pc speaker")
 
 try:
@@ -179,7 +191,11 @@ def select_mono(samples: Any, strategy: str | None = None) -> Any:
         return np.mean(channels, axis=1).astype("float32")
     if selected == "loudest":
         rms = np.sqrt(np.mean(np.square(channels), axis=0))
-        return channels[:, int(np.argmax(rms))].astype("float32")
+        active_channels = np.flatnonzero(rms >= MIN_ACTIVE_CHANNEL_RMS)
+        if active_channels.size == 0:
+            return np.zeros(channels.shape[0], dtype="float32")
+        loudest = active_channels[int(np.argmax(rms[active_channels]))]
+        return channels[:, int(loudest)].astype("float32")
     raise ValueError("Invalid channel strategy")
 
 
@@ -201,6 +217,31 @@ def _finite_positive(value: Any, fallback: float) -> float:
     except (TypeError, ValueError, OverflowError):
         return fallback
     return value if np.isfinite(value) and value > 0 else fallback
+
+
+def _noise_gate_thresholds(
+    block_levels: list[float],
+    fixed_threshold: float,
+    start_multiplier: float,
+    stop_multiplier: float,
+) -> tuple[float | None, float, float, bool]:
+    """Derive adaptive thresholds, falling back when calibration contains a loud start."""
+    if not block_levels:
+        return None, fixed_threshold, fixed_threshold, False
+    noise_floor = float(np.median(block_levels))
+    loud_start_limit = fixed_threshold * start_multiplier
+    loud_start = (
+        noise_floor >= loud_start_limit
+        or max(block_levels) >= max(loud_start_limit, noise_floor * start_multiplier)
+    )
+    if loud_start:
+        return None, fixed_threshold, fixed_threshold, False
+    return (
+        noise_floor,
+        max(fixed_threshold, noise_floor * start_multiplier),
+        max(fixed_threshold, noise_floor * stop_multiplier),
+        True,
+    )
 
 
 def _finite_peak_ceiling(value: Any, fallback: float) -> float:
@@ -270,6 +311,18 @@ def record_audio(max_seconds: float | None = None, device_index: int | None = No
     silent_for = 0.0
     limit = float(max_seconds if max_seconds is not None else config.STT_MAX_SECONDS)
     block_seconds = 0.1
+    calibration_block_count = max(1, int(round(0.3 / block_seconds)))
+    fixed_threshold = _finite_positive(config.STT_SILENCE_THRESHOLD, 0.01)
+    start_multiplier = _finite_positive(config.STT_NOISE_START_MULTIPLIER, 3.0)
+    stop_multiplier = _finite_positive(config.STT_NOISE_STOP_MULTIPLIER, 1.5)
+    calibration_levels: list[float] = []
+    calibration_retried = False
+    calibrated = False
+    noise_floor: float | None = None
+    speech_start_threshold = fixed_threshold
+    silence_stop_threshold = fixed_threshold
+    calibration_used = False
+    stop_reason = "max_time"
     stream = None
     started_at = time.monotonic()
     try:
@@ -290,20 +343,87 @@ def record_audio(max_seconds: float | None = None, device_index: int | None = No
                 stream = None
         if stream is None:
             raise OSError("no_supported_sample_rate")
-        _LAST_SETTINGS = {"sample_rate": native_rate, "channels": native_channels, "device_index": _device() if device_index is None else device_index, "device_name": device_name, "channel_analysis": []}
+        _LAST_SETTINGS = {
+            "sample_rate": native_rate,
+            "channels": native_channels,
+            "device_index": _device() if device_index is None else device_index,
+            "device_name": device_name,
+            "channel_analysis": [],
+            "noise_floor": None,
+            "speech_start_threshold": fixed_threshold,
+            "silence_stop_threshold": fixed_threshold,
+            "calibration_used": False,
+            "stop_reason": stop_reason,
+        }
+
+        def process_level(level: float) -> bool:
+            nonlocal started, silent_for, stop_reason
+            if not started and level >= speech_start_threshold:
+                started = True
+                silent_for = 0.0
+            elif started and level >= silence_stop_threshold:
+                silent_for = 0.0
+            elif started:
+                silent_for += block_seconds
+                if silent_for >= float(config.STT_SILENCE_SECONDS):
+                    stop_reason = "silence"
+                    return True
+            return False
+
+        def finish_calibration() -> bool:
+            nonlocal calibrated, noise_floor, speech_start_threshold, silence_stop_threshold, calibration_used
+            noise_floor, speech_start_threshold, silence_stop_threshold, calibration_used = _noise_gate_thresholds(
+                calibration_levels,
+                fixed_threshold,
+                start_multiplier,
+                stop_multiplier,
+            )
+            calibrated = True
+            _LAST_SETTINGS.update(
+                {
+                    "noise_floor": noise_floor,
+                    "speech_start_threshold": speech_start_threshold,
+                    "silence_stop_threshold": silence_stop_threshold,
+                    "calibration_used": calibration_used,
+                }
+            )
+            for calibration_level in calibration_levels:
+                if process_level(calibration_level):
+                    return True
+            return False
+
         while time.monotonic() - started_at < limit:
             data, _ = stream.read(int(native_rate * block_seconds))
             chunk = np.asarray(data)
             mono = select_mono(chunk)
             chunks.append(chunk)
             level = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
-            if level >= float(config.STT_SILENCE_THRESHOLD):
-                started = True
-                silent_for = 0.0
-            elif started:
-                silent_for += block_seconds
-                if silent_for >= float(config.STT_SILENCE_SECONDS):
-                    break
+            if not calibrated:
+                calibration_levels.append(level)
+                if len(calibration_levels) >= calibration_block_count:
+                    if (
+                        not calibration_retried
+                        and float(np.median(calibration_levels)) < MIN_ACTIVE_CHANNEL_RMS
+                        and max(calibration_levels) < fixed_threshold
+                    ):
+                        calibration_levels.clear()
+                        calibration_retried = True
+                    elif finish_calibration():
+                        break
+                continue
+            if process_level(level):
+                break
+        if not calibrated:
+            finish_calibration()
+        _LAST_SETTINGS.update(
+            {
+                "noise_floor": noise_floor,
+                "speech_start_threshold": speech_start_threshold,
+                "silence_stop_threshold": silence_stop_threshold,
+                "calibration_used": calibration_used,
+                "stop_reason": stop_reason,
+            }
+        )
         samples = np.concatenate(chunks, axis=0) if chunks else np.array([], dtype="float32")
         _LAST_SETTINGS["channel_analysis"] = analyze_channels(samples)
         samples = _mono_resample(samples, native_rate)
