@@ -7,8 +7,8 @@ information comes from free services through controlled tools.
 ## Implemented features
 
 - Local Ollama conversation and Gemini online conversation with Ollama fallback.
-- Voice-first startup with speech input/output and text fallback; voice mode can
-  also be entered from the terminal.
+- Experimental voice input, disabled by default; type `voice mode` to start it.
+  Spoken replies remain controlled by `VOICE_ENABLED`.
 - Optional wake-word mode. It is disabled by default and can be enabled in
   `config.json`.
 - Bounded, process-local conversation memory. Private messages are excluded from
@@ -22,12 +22,15 @@ information comes from free services through controlled tools.
 - Confirmed opening of allowlisted applications and websites.
 - Confirmed screenshots, privacy-safe logs, and automated offline tests.
 
-The terminal starts by trying voice mode and falls back to typed chat when voice
-is unavailable. Empty input, Ctrl+C, and EOF are handled safely. Wake-word
-detection is opt-in and disabled by default. Task operations are handled by local
-request parsing; task and planner functions are not part of the model's active
-tool registry. Daily-planner functions exist and are tested, but are not yet
-routed as normal user requests through the assistant.
+The terminal starts in typed chat by default. Voice input is experimental and
+controlled by `VOICE_INPUT_ENABLED` (default `false`); type `voice mode` to opt
+in for a session. Current voice/STT experiments are parked on the
+`wip-voice-stt-gate` branch. Spoken replies continue to follow `VOICE_ENABLED`.
+Empty input, Ctrl+C, and EOF are handled safely. Wake-word detection is opt-in
+and disabled by default. Task operations are handled by local request parsing;
+task and planner functions are not part of the model's active tool registry.
+Daily-planner functions exist and are tested, but are not yet routed as normal
+user requests through the assistant.
 
 Dashboard, Android, and specialized-agent features are deferred and are not
 implemented.
@@ -119,7 +122,8 @@ database. Private messages are excluded from Gemini context.
 - Small local models may skip tool calls; Python fallback logic handles common
   real-time requests.
 - Speech recognition may require an approved one-time download of its local
-  model and Windows microphone permissions.
+  model and Windows microphone permissions. Voice input is experimental and off
+  by default; its current work is parked on `wip-voice-stt-gate`.
 - Wake-word mode requires its local ONNX model assets and the `openwakeword`
   dependency; the feature remains disabled by default.
 - Daily-planner operations are implemented in modules but are not yet wired into

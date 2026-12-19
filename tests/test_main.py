@@ -11,6 +11,7 @@ def run_terminal(monkeypatch, inputs, answer_result="reply", answer_side_effect=
     """Run the terminal loop with mocked input, status, and brain calls."""
     values = iter(inputs)
     monkeypatch.setattr(main.config, "VOICE_ENABLED", False)
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", False)
 
     def fake_input(_prompt):
         """Return the next test input."""
@@ -30,6 +31,7 @@ def run_terminal(monkeypatch, inputs, answer_result="reply", answer_side_effect=
 
 def test_startup_enters_voice_mode_before_text_input(monkeypatch):
     """Startup delegates to voice mode before accepting typed input."""
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", True)
     calls = []
 
     def start_voice(history, private_mode):
@@ -43,8 +45,49 @@ def test_startup_enters_voice_mode_before_text_input(monkeypatch):
     assert calls[0][1] is False
 
 
+def test_disabled_voice_input_starts_typed_without_loading_models(monkeypatch, capsys):
+    """Disabled startup goes straight to typing without microphone or model calls."""
+    prompts = []
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        return "exit"
+
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", False)
+    with patch("builtins.input", side_effect=fake_input), patch.object(
+        main.PROVIDER_MANAGER, "status_lines", return_value=[]
+    ), patch.object(main, "_start_voice_mode") as startup_voice, patch.object(
+        main, "_listen_once"
+    ) as listen, patch.object(main.stt, "ensure_model") as whisper_model, patch.object(
+        main.audio, "record_audio"
+    ) as recorder, patch.object(main, "_wake_mode") as wake_mode:
+        main.main()
+
+    output = capsys.readouterr().out
+    assert prompts == ["You: "]
+    assert "Listening..." not in output
+    startup_voice.assert_not_called()
+    listen.assert_not_called()
+    whisper_model.assert_not_called()
+    recorder.assert_not_called()
+    wake_mode.assert_not_called()
+
+
+def test_voice_input_enabled_can_be_overridden_by_config_json(monkeypatch, tmp_path):
+    """The normal config.json setting can opt startup back into voice input."""
+    config_path = tmp_path / "config.json"
+    config_path.write_text('{"VOICE_INPUT_ENABLED": true}', encoding="utf-8")
+    monkeypatch.setattr(main.config, "CONFIG_FILE", config_path)
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", False)
+
+    main.config.load_config()
+
+    assert main.config.VOICE_INPUT_ENABLED is True
+
+
 def test_text_and_voice_dispatch_share_one_memory_session(monkeypatch):
     """The startup voice dispatcher and later text turn receive one context object."""
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", True)
     contexts = []
 
     def start_voice(history, private_mode):
@@ -65,6 +108,7 @@ def test_text_and_voice_dispatch_share_one_memory_session(monkeypatch):
 
 def test_startup_voice_failure_falls_back_to_text_mode(monkeypatch):
     """A startup microphone/STT failure returns to the normal text loop."""
+    monkeypatch.setattr(main.config, "VOICE_INPUT_ENABLED", True)
     monkeypatch.setattr(main, "_listen_once", lambda: "")
     with patch("builtins.input", side_effect=["hello", "exit"]), patch.object(main.PROVIDER_MANAGER, "status_lines", return_value=[]), patch.object(main, "answer", return_value="reply") as answer:
         main.main()

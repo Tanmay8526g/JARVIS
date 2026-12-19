@@ -281,7 +281,7 @@ def _handle_stt_command(user_text: str) -> bool:
     return False
 
 def main() -> None:
-    """Run the terminal chat loop with voice-first startup and text fallback."""
+    """Run the terminal chat loop with optional voice input."""
     history = ConversationMemory(max_messages=getattr(config, "MEMORY_MAX_MESSAGES", config.MAX_MESSAGES))
     private_mode = False
     print(f"JARVIS v{config.APP_VERSION}")
@@ -289,9 +289,10 @@ def main() -> None:
     for status_line in PROVIDER_MANAGER.status_lines():
         print(status_line)
     print("Type a message, 'voice mode', 'wake mode', 'private on', 'private off', 'exit', or 'quit'.")
-    private_mode, exit_requested = _start_voice_mode(history, private_mode)
-    if exit_requested:
-        return
+    if config.VOICE_INPUT_ENABLED:
+        private_mode, exit_requested = _start_voice_mode(history, private_mode)
+        if exit_requested:
+            return
     while True:
         prompt = "[private] You: " if private_mode else "You: "
         try:

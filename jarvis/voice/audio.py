@@ -13,6 +13,7 @@ from . import tts
 LOGGER = logging.getLogger("jarvis")
 SAMPLE_RATE = 16000
 CHANNELS = 1
+MIN_ACTIVE_CHANNEL_RMS = 1e-3
 _LAST_ERROR = ""
 _LAST_SETTINGS = {"sample_rate": SAMPLE_RATE, "channels": CHANNELS, "device_index": None, "device_name": "system default", "channel_analysis": []}
 _HIDDEN_DEVICE_WORDS = ("virtual", "stereo mix", "intelligo", "system virtual line", "pc speaker")
@@ -179,7 +180,11 @@ def select_mono(samples: Any, strategy: str | None = None) -> Any:
         return np.mean(channels, axis=1).astype("float32")
     if selected == "loudest":
         rms = np.sqrt(np.mean(np.square(channels), axis=0))
-        return channels[:, int(np.argmax(rms))].astype("float32")
+        active_channels = np.flatnonzero(rms >= MIN_ACTIVE_CHANNEL_RMS)
+        if active_channels.size == 0:
+            return np.zeros(channels.shape[0], dtype="float32")
+        loudest = active_channels[int(np.argmax(rms[active_channels]))]
+        return channels[:, int(loudest)].astype("float32")
     raise ValueError("Invalid channel strategy")
 
 
