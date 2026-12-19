@@ -36,6 +36,7 @@ class ProviderManager:
     def __init__(self) -> None:
         """Create a manager using current configuration values."""
         self.active_name = self._valid_name(config.LLM_PROVIDER)
+        self.local_only = False
         self._missing_reported = False
         self._last_reasons: dict[str, str] = {}
 
@@ -89,7 +90,9 @@ class ProviderManager:
         provider_name = self.active_name
         missing_key = False
         try:
-            return self._attempt(provider_name, messages, tools)
+            response = self._attempt(provider_name, messages, tools)
+            response.provider = provider_name
+            return response
         except MissingAPIKeyError:
             self._last_reasons[provider_name] = "reason=missing GEMINI_API_KEY"
             self._report_missing_key()
@@ -98,18 +101,21 @@ class ProviderManager:
             if _retryable(error):
                 time.sleep(0.2)
                 try:
-                    return self._attempt(provider_name, messages, tools)
+                    response = self._attempt(provider_name, messages, tools)
+                    response.provider = provider_name
+                    return response
                 except Exception:
                     pass
             else:
                 LOGGER.error("provider=%s success=false error_type=%s", provider_name, type(error).__name__)
-        fallback_name = self._valid_name(config.LLM_FALLBACK_PROVIDER)
+        fallback_name = "ollama" if self.local_only else self._valid_name(config.LLM_FALLBACK_PROVIDER)
         if fallback_name == provider_name:
             raise RuntimeError("The language model is unavailable.")
         try:
             # A local fallback gets plain conversation only.
             fallback_tools = [] if provider_name == "gemini" and fallback_name == "ollama" else tools
             response = self._attempt(fallback_name, messages, fallback_tools)
+            response.provider = fallback_name
             reason = self._last_reasons.get(provider_name, "reason=provider failure")
             response.notice = f"{provider_name.capitalize()} is unavailable ({reason}); using local model."
             return response
@@ -125,6 +131,7 @@ class ProviderManager:
         try:
             provider = self._provider(name)
             response = provider.chat(provider_messages, tools)
+            response.provider = name
             LOGGER.info("provider=%s model=%s duration=%.3f success=true", name, provider.model, time.perf_counter() - started)
             return response
         except MissingAPIKeyError:

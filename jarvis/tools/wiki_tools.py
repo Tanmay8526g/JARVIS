@@ -10,4 +10,4 @@ def wikipedia_summary(topic: str) -> str:
         response.raise_for_status()
         data = response.json()
         return short({"title": data.get("title"), "summary": data.get("extract"), "url": data.get("content_urls", {}).get("desktop", {}).get("page"), "source": "Wikipedia"})
-    except Exception as error: return f"Wikipedia lookup failed: {error}"
+    except Exception: return "Wikipedia lookup failed. Please try again."

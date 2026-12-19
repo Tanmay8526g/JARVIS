@@ -33,8 +33,8 @@ def open_website(url: str) -> str:
             return "The user declined to open the website."
         webbrowser.open(cleaned_url)
         return f"Opened {cleaned_url} in the default browser."
-    except Exception as error:
-        return f"Could not open website: {error}"
+    except Exception:
+        return "Could not open the website."
 
 def open_application(name: str) -> str:
     """Confirm and open an allowlisted application."""
@@ -50,8 +50,8 @@ def open_application(name: str) -> str:
         else:
             os.startfile(target)
         return f"Opened {key}."
-    except Exception as error:
-        return f"Could not open application: {error}"
+    except Exception:
+        return "Could not open the application."
 
 def take_screenshot() -> str:
     """Confirm and save a screenshot."""
@@ -70,5 +70,5 @@ def take_screenshot() -> str:
             counter += 1
         ImageGrab.grab(all_screens=True).save(path)
         return f"Screenshot saved to {path}."
-    except Exception as error:
-        return f"Could not take screenshot: {error}"
+    except Exception:
+        return "Screenshot capture failed. Please try again."

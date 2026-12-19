@@ -84,7 +84,7 @@ def get_weather(city: str) -> str:
             result["suggested_city"] = suggested_city
             result["suggested_location"] = _place_label(suggestion)
         return short(result)
-    except Exception as error: return f"Weather lookup failed: {error}"
+    except Exception: return "Weather lookup failed. Please try again."
 
 def get_air_quality(city: str) -> str:
     """Return current air-quality data."""
@@ -98,4 +98,4 @@ def get_air_quality(city: str) -> str:
             result["suggested_city"] = suggested_city
             result["suggested_location"] = _place_label(suggestion)
         return short(result)
-    except Exception as error: return f"Air-quality lookup failed: {error}"
+    except Exception: return "Air quality lookup failed. Please try again."

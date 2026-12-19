@@ -25,6 +25,39 @@ def test_429_retries_then_falls_back(monkeypatch):
         response = manager.chat([], [])
     assert response.text == "local"
     assert "using local model" in response.notice
+    assert response.provider == "ollama"
+
+
+def test_normal_online_chat_uses_gemini_and_reports_gemini(monkeypatch):
+    """An available online turn calls Gemini and records its identity."""
+    manager = ProviderManager()
+    manager.active_name = "gemini"
+    with patch.object(manager, "_attempt", return_value=NormalizedResponse(text="online")) as attempt:
+        response = manager.chat([], [])
+    attempt.assert_called_once_with("gemini", [], [])
+    assert response.text == "online"
+    assert response.provider == "gemini"
+
+
+def test_local_only_never_uses_configured_gemini_fallback(monkeypatch):
+    """Local-only mode stays on Ollama even if fallback config names Gemini."""
+    monkeypatch.setattr(config, "LLM_FALLBACK_PROVIDER", "gemini")
+    manager = ProviderManager()
+    manager.active_name = "ollama"
+    manager.local_only = True
+    attempted: list[str] = []
+
+    def fail_ollama(name, messages, tools):
+        """Record attempts and simulate Ollama being unavailable."""
+        attempted.append(name)
+        raise RuntimeError("offline")
+
+    with patch.object(manager, "_attempt", side_effect=fail_ollama):
+        try:
+            manager.chat([], [])
+        except RuntimeError as error:
+            assert str(error) == "The language model is unavailable."
+    assert attempted == ["ollama"]
 
 
 def test_missing_key_falls_back_without_exposing_key(monkeypatch, capsys, caplog):

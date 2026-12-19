@@ -21,4 +21,4 @@ def get_news(topic: str = "", max_items: int = 5) -> str:
                     source = source.get("title", "")
                 rows.append({"headline": entry.get("title", ""), "source": source or feed.feed.get("title", "RSS"), "published": entry.get("published", entry.get("updated", "")), "link": entry.get("link", "")})
         return json.dumps(rows[:limit], ensure_ascii=False) if rows else "No news items were found."
-    except Exception as error: return f"News lookup failed: {error}"
+    except Exception: return "News retrieval failed. Please try again."

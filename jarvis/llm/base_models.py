@@ -18,3 +18,4 @@ class NormalizedResponse:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     notice: str = ""
+    provider: str = ""

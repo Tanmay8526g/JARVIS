@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+APP_VERSION = "1.0.0"
 MODEL = "llama3.2:3b"
 LLM_PROVIDER = "ollama"
 LLM_FALLBACK_PROVIDER = "ollama"
@@ -18,6 +19,8 @@ ROUTING_GEMINI_KEYWORDS = ("weather", "air quality", "aqi", "news", "latest", "c
 ROUTING_LOCAL_KEYWORDS = ("hello", "hi", "hey", "thanks", "thank you", "okay", "ok", "good morning", "good night")
 # Short messages without a tool keyword are treated as casual in smart mode.
 ROUTING_LOCAL_MAX_CHARS = 120
+# Minimum similarity for asking before running a misspelled Jarvis command.
+COMMAND_MIN_SIMILARITY = 0.70
 # Common city names used only for local typo recovery after geocoding fails.
 COMMON_CITIES = (
     "Ahmedabad", "Bengaluru", "Bhopal", "Chandigarh", "Chennai", "Delhi",
@@ -27,7 +30,12 @@ COMMON_CITIES = (
     "Singapore", "Dubai", "Toronto", "Berlin", "Rome", "Chicago", "Los Angeles",
 )
 MAX_MESSAGES = 10
+MEMORY_MAX_MESSAGES = 20
 MAX_TOOL_ROUNDS = 4
+MAX_PLANNED_TASKS = 4
+MAX_SEARCH_CALLS = 6
+MAX_RESULTS_PER_TASK = 5
+MAX_PLAN_REPAIR_ATTEMPTS = 1
 TIMEOUT = 10
 MAX_TOOL_CHARS = 3000
 DEBUG = True
@@ -36,12 +44,40 @@ VOICE_RATE = 180
 VOICE_VOLUME = 1.0
 VOICE_ID = ""
 VOICE_MAX_CHARS = 400
+STT_ENABLED = True
+STT_MODEL_SIZE = "base"
+STT_LANGUAGE = "en"
+STT_DEVICE_INDEX = ""
+STT_SILENCE_SECONDS = 1.0
+STT_SILENCE_THRESHOLD = 0.01
+STT_MAX_SECONDS = 15
+# Peak loudness below this value produces a microphone-volume hint.
+STT_MIN_LOUDNESS = 0.02
+# Lower-than-default VAD threshold helps keep quiet speech segments.
+STT_VAD_THRESHOLD = 0.35
+# Choose how multichannel input becomes mono: average or loudest RMS channel.
+STT_CHANNEL_STRATEGY = "average"
+# Amplitude at or above this value is reported as clipping.
+STT_CLIP_THRESHOLD = 0.99
+STT_NORMALIZE_ENABLED = False
+STT_NORMALIZE_TARGET_RMS = 0.05
+STT_NORMALIZE_MAX_GAIN = 4.0
+STT_NORMALIZE_PEAK_CEILING = 0.95
+STT_NORMALIZE_MIN_RMS = 0.01
+STT_SAVE_AUDIO = False
+STT_CONFIRM_ALL = False
+WAKE_MODE_ENABLED = False
+WAKE_WORD_THRESHOLD = 0.5
+WAKE_POST_TTS_COOLDOWN = 1.0
+WAKE_AUDIO_BUFFER_FRAMES = 24
+WAKE_DIAGNOSTICS = False
 USER_AGENT = "Jarvis/1.0 (personal assistant)"
 ALLOWED_APPS = {"notepad": "notepad.exe", "calculator": "calc.exe", "browser": "https://www.google.com"}
 ROOT = Path(__file__).resolve().parent.parent
 LOG_FILE = ROOT / "logs" / "jarvis.log"
 CONFIG_FILE = ROOT / "config.json"
 ENV_FILE = ROOT / ".env"
+TASK_DB_PATH = ROOT / "workspace" / "tasks.sqlite3"
 LOGGER = logging.getLogger("jarvis")
 
 
@@ -90,10 +126,10 @@ def gemini_api_key() -> str | None:
 
 def load_config() -> None:
     """Load known settings from config.json if it exists."""
-    global MODEL, MAX_MESSAGES, MAX_TOOL_ROUNDS, TIMEOUT, MAX_TOOL_CHARS, DEBUG, USER_AGENT, ALLOWED_APPS
+    global MODEL, MAX_MESSAGES, MAX_TOOL_ROUNDS, MAX_PLANNED_TASKS, MAX_SEARCH_CALLS, MAX_RESULTS_PER_TASK, MAX_PLAN_REPAIR_ATTEMPTS, TIMEOUT, MAX_TOOL_CHARS, DEBUG, USER_AGENT, ALLOWED_APPS
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
-        for name in ("MODEL", "LLM_PROVIDER", "LLM_FALLBACK_PROVIDER", "GEMINI_MODEL", "ROUTING_MODE", "ROUTING_GEMINI_KEYWORDS", "ROUTING_LOCAL_KEYWORDS", "ROUTING_LOCAL_MAX_CHARS", "COMMON_CITIES", "MAX_MESSAGES", "MAX_TOOL_ROUNDS", "TIMEOUT", "MAX_TOOL_CHARS", "DEBUG", "VOICE_ENABLED", "VOICE_RATE", "VOICE_VOLUME", "VOICE_ID", "VOICE_MAX_CHARS", "USER_AGENT", "ALLOWED_APPS"):
+        for name in ("MODEL", "LLM_PROVIDER", "LLM_FALLBACK_PROVIDER", "GEMINI_MODEL", "ROUTING_MODE", "ROUTING_GEMINI_KEYWORDS", "ROUTING_LOCAL_KEYWORDS", "ROUTING_LOCAL_MAX_CHARS", "COMMAND_MIN_SIMILARITY", "COMMON_CITIES", "MAX_MESSAGES", "MEMORY_MAX_MESSAGES", "MAX_TOOL_ROUNDS", "MAX_PLANNED_TASKS", "MAX_SEARCH_CALLS", "MAX_RESULTS_PER_TASK", "MAX_PLAN_REPAIR_ATTEMPTS", "TIMEOUT", "MAX_TOOL_CHARS", "DEBUG", "VOICE_ENABLED", "VOICE_RATE", "VOICE_VOLUME", "VOICE_ID", "VOICE_MAX_CHARS", "STT_ENABLED", "STT_MODEL_SIZE", "STT_LANGUAGE", "STT_DEVICE_INDEX", "STT_SILENCE_SECONDS", "STT_SILENCE_THRESHOLD", "STT_MAX_SECONDS", "STT_MIN_LOUDNESS", "STT_VAD_THRESHOLD", "STT_CHANNEL_STRATEGY", "STT_CLIP_THRESHOLD", "STT_NORMALIZE_ENABLED", "STT_NORMALIZE_TARGET_RMS", "STT_NORMALIZE_MAX_GAIN", "STT_NORMALIZE_PEAK_CEILING", "STT_NORMALIZE_MIN_RMS", "STT_SAVE_AUDIO", "STT_CONFIRM_ALL", "WAKE_MODE_ENABLED", "WAKE_WORD_THRESHOLD", "WAKE_POST_TTS_COOLDOWN", "WAKE_AUDIO_BUFFER_FRAMES", "WAKE_DIAGNOSTICS", "USER_AGENT", "ALLOWED_APPS"):
             if name in data:
                 globals()[name] = _valid_allowed_apps(data[name]) if name == "ALLOWED_APPS" else data[name]
     except (OSError, ValueError):

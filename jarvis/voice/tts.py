@@ -9,6 +9,7 @@ from typing import Any
 from .. import config
 
 LOGGER = logging.getLogger("jarvis")
+_SPEAKING = False
 
 try:
     import pyttsx3
@@ -80,8 +81,10 @@ def speak(text: str) -> bool:
     if pyttsx3 is None:
         LOGGER.error("speech success=false reason=pyttsx3_import_error")
         return False
+    global _SPEAKING
     engine: Any = None
     try:
+        _SPEAKING = True
         engine = pyttsx3.init()
         engine.setProperty("rate", config.VOICE_RATE)
         engine.setProperty("volume", config.VOICE_VOLUME)
@@ -95,11 +98,17 @@ def speak(text: str) -> bool:
         LOGGER.error("speech success=false reason=%s", type(error).__name__)
         return False
     finally:
+        _SPEAKING = False
         if engine is not None:
             try:
                 engine.stop()
             except Exception:
                 pass
+
+
+def is_speaking() -> bool:
+    """Return whether text-to-speech is currently active."""
+    return _SPEAKING
 
 
 def list_voices() -> list[tuple[str, str, str]]:

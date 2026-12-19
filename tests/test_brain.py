@@ -18,6 +18,71 @@ def test_direct_time_answer_does_not_depend_on_model():
         assert "It is 06:25:00 PM" in answer("what time is it?", history())
     model.assert_not_called()
 
+
+def test_direct_date_answer_does_not_depend_on_model():
+    """An explicit date request still uses the direct datetime path."""
+    with patch("jarvis.brain._call") as model, patch("jarvis.brain.run_tool", return_value="Wednesday, 11 November 2026, 06:25:00 PM (IST)"):
+        assert "Today is Wednesday, 11 November 2026." in answer("What is today's date?", history())
+    model.assert_not_called()
+
+
+def test_datetime_intent_is_explicit_and_word_bounded():
+    """Current factual subjects must not be treated as time requests."""
+    assert brain._datetime_request("What time is it?")
+    assert brain._datetime_request("What is today's date?")
+    assert brain._datetime_request("What day is it today?")
+    assert not brain._datetime_request("Who is our current president and prime minister?")
+    assert not brain._datetime_request("Who is the current Prime Minister of India?")
+
+
+def test_officeholder_voice_wording_plans_both_roles_without_guessing_country():
+    """The possessive voice wording creates bounded searches without inventing a country."""
+    plan = brain._plan_query("Who is our current president and prime minister?")
+    assert plan is not None
+    assert [task.query for task in plan.tasks] == ["Current president", "Current prime minister"]
+    assert "India" not in plan.original_request
+
+
+def test_typed_and_transcribed_officeholder_questions_use_factual_routing():
+    """Typed and voice-transcribed officeholder wording both avoid datetime routing."""
+    questions = [
+        "Who is the current Prime Minister and President of India?",
+        "Who is our current president and prime minister?",
+    ]
+    for question in questions:
+        assert brain.fallback(question)[0] == "web_search"
+        assert not brain._datetime_request(question)
+        assert "get_current_datetime" not in {tool.__name__ for tool in brain._tools_for_turn(question)}
+
+
+def test_datetime_and_factual_intents_do_not_share_state():
+    """Intent classification is recomputed independently for consecutive turns."""
+    assert brain.fallback("What time is it?")[0] == "get_current_datetime"
+    assert brain.fallback("Who is our current president and prime minister?")[0] == "web_search"
+
+
+def test_datetime_tool_is_not_available_for_officeholder_questions():
+    """A current officeholder question cannot expose the datetime tool to the model."""
+    names = {tool.__name__ for tool in brain._tools_for_turn("Who is our current president and prime minister?")}
+    assert "web_search" in names
+    assert "get_current_datetime" not in names
+
+
+def test_model_datetime_call_is_rejected_for_factual_question():
+    """A hallucinated datetime call is rejected and the factual fallback continues."""
+    datetime_call = {"function": {"name": "get_current_datetime", "arguments": {}}}
+    responses = [
+        {"message": {"tool_calls": [datetime_call], "content": ""}},
+        {"message": {"tool_calls": [], "content": ""}},
+    ]
+    with patch("jarvis.brain._call", side_effect=responses) as model, patch(
+        "jarvis.brain.run_tool", return_value=_search_rows({"title": "Officeholders", "url": "https://example.test/officeholders"})
+    ) as run:
+        result = answer("Who is our current president and prime minister?", history())
+    assert "officeholders" in result.lower()
+    assert all(call.args[0] != "get_current_datetime" for call in run.call_args_list)
+    assert model.call_count <= brain.MAX_TOOL_ROUNDS
+
 def test_duplicate_tool_call_runs_once():
     """Identical calls in one turn reuse the first result."""
     call = {"function":{"name":"web_search","arguments":{"query":"x","max_results":5}}}
@@ -25,11 +90,235 @@ def test_duplicate_tool_call_runs_once():
         answer("current price", history())
         assert run.call_count == 1
 
+
+def test_provider_fallback_reuses_tool_result_without_rerunning():
+    """A model/provider fallback does not execute an already completed tool twice."""
+    call = {"function": {"name": "web_search", "arguments": {"query": "current price", "max_results": 5}}}
+    responses = [
+        {"message": {"tool_calls": [call], "content": ""}},
+        RuntimeError("Gemini unavailable"),
+    ]
+    with patch("jarvis.brain._call", side_effect=responses), patch(
+        "jarvis.brain.run_tool", return_value='[{"title":"Result","url":"https://example.com"}]'
+    ) as run:
+        result = answer("current price", history())
+    assert "example.com" in result
+    run.assert_called_once_with("web_search", {"query": "current price", "max_results": 5})
+
 def test_refusal_after_tool_result_uses_result():
     """A refusal is replaced by a tool-result answer."""
     call = {"function":{"name":"web_search","arguments":{"query":"x","max_results":5}}}
     with patch("jarvis.brain._call", side_effect=[{"message":{"tool_calls":[call],"content":""}}, {"message":{"tool_calls":[],"content":"I'm not aware of real-time information."}}]), patch("jarvis.brain.run_tool", return_value='[{"url":"https://example.com"}]'):
         assert "https://example.com" in answer("current price", history())
+
+
+def test_answer_source_reports_actual_fallback_provider(monkeypatch, capsys):
+    """A fallback response is reported as Ollama, not as the failed Gemini choice."""
+    monkeypatch.setattr(brain.config, "ROUTING_MODE", "gemini_first")
+    with patch.object(brain.PROVIDER_MANAGER, "availability", return_value={"gemini": True, "ollama": True}), patch.object(
+        brain.PROVIDER_MANAGER,
+        "chat",
+        return_value=brain.NormalizedResponse(text="local answer", provider="ollama"),
+    ):
+        answer("hello", history())
+    assert "answer_source=model only provider=ollama" in capsys.readouterr().out
+
+
+def _search_call(query):
+    """Build a deterministic web-search tool call for aggregation tests."""
+    return {"function": {"name": "web_search", "arguments": {"query": query, "max_results": 5}}}
+
+
+def _search_rows(*rows):
+    """Build a deterministic web-search JSON payload."""
+    import json
+    return json.dumps(list(rows))
+
+
+def test_multi_part_search_results_are_aggregated():
+    """Every successful search contributes to a multi-part fallback answer."""
+    queries = ["Prime Minister India", "President India"]
+    responses = [
+        {"message": {"tool_calls": [], "content": "I'm not aware of real-time information."}},
+    ]
+    def fake_tool(name, args):
+        if "prime minister" in args["query"].casefold():
+            return _search_rows({"title": "Prime Minister of India", "url": "https://example.test/pm"})
+        return _search_rows({"title": "President of India", "url": "https://example.test/president"})
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=fake_tool):
+        result = answer("Who is the Prime Minister of India currently and who is the President of India currently?", history())
+    assert "Prime Minister of India" in result
+    assert "President of India" in result
+
+
+def test_multi_part_search_examples_keep_both_topics():
+    """The common two-topic question shapes retain both search topics."""
+    cases = [
+        ("What is the capital of France and the capital of Germany?", "Capital of France", "Capital of Germany"),
+        ("Who is the current President and Prime Minister of India?", "President of India", "Prime Minister of India"),
+        ("Explain Python and Java differences.", "Python differences", "Java differences"),
+        ("Compare Excel and Google Sheets.", "Excel", "Google Sheets"),
+    ]
+    for question, first_title, second_title in cases:
+        responses = [
+            {"message": {"tool_calls": [], "content": "I don't have access to real-time information."}},
+        ]
+        calls = {"count": 0}
+        def fake_tool(name, args):
+            title = first_title if calls["count"] == 0 else second_title
+            calls["count"] += 1
+            return _search_rows({"title": title, "url": f"https://example.test/{title}"})
+        with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=fake_tool):
+            result = answer(question, history())
+        assert first_title in result and second_title in result
+
+
+def test_planner_keeps_single_subject_as_one_task_and_skips_casual_text():
+    """Planning is bounded and does not turn ordinary text into searches."""
+    single = brain._plan_query("Who is the current Prime Minister of India?")
+    assert single is not None and len(single.tasks) == 1
+    assert brain._plan_query("hello there") is None
+    assert brain._plan_query("2 + 2") is None
+
+
+def test_research_impact_is_one_synthesis_task():
+    """Related research and impact wording is not split into unrelated tasks."""
+    plan = brain._plan_query("Research the latest AI developments and explain their impact on education.")
+    assert plan is not None and plan.synthesis_required is True
+    assert len(plan.tasks) == 1
+    assert plan.tasks[0].intent == "research_synthesis"
+
+
+def test_planner_deduplicates_and_bounds_tasks():
+    """Equivalent planned queries are removed and task count is capped."""
+    candidates = [(f"Subject {index}", "fact", "same query" if index < 2 else f"query {index}") for index in range(8)]
+    plan = brain._make_query_plan("request", candidates)
+    assert plan is not None
+    assert len(plan.tasks) == 4
+    assert [task.query for task in plan.tasks].count("same query") == 1
+
+
+def test_invalid_tool_and_empty_query_are_rejected():
+    """Provider-generated invalid tool requests never execute tools."""
+    responses = [
+        {"message": {"tool_calls": [
+            {"function": {"name": "unknown_tool", "arguments": {}}},
+            _search_call(""),
+        ], "content": ""}},
+        {"message": {"tool_calls": [], "content": "No usable research was completed."}},
+    ]
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool") as run:
+        result = answer("Investigate this", history())
+    run.assert_not_called()
+    assert "query rejected" in result.lower()
+
+
+def test_missing_plan_evidence_gets_at_most_one_repair():
+    """Planner repair is bounded to one attempt after initial failures."""
+    plan = brain._plan_query("What are the capitals of France and Germany?")
+    assert plan is not None
+    with patch("jarvis.brain._tool_result", return_value="Web search failed. Please try again.") as run:
+        successful, evidence, coverage, _, calls = brain._execute_query_plan(plan, "question", {})
+    assert not successful
+    assert len(evidence) == 3
+    assert calls == 3
+    assert not any(coverage.values())
+    assert run.call_count == 3
+
+
+def test_planned_evidence_reaches_final_synthesis_with_original_request():
+    """The final provider call receives every planned result and the user request."""
+    captured = []
+    responses = [{"message": {"tool_calls": [], "content": "France and Germany each have evidence above."}}]
+    def fake_call(messages, tools):
+        captured.append(messages)
+        return responses[0]
+    def fake_tool(name, args):
+        return _search_rows({"title": args["query"], "url": f"https://example.test/{args['query']}"})
+    question = "What are the capitals of France and Germany?"
+    with patch("jarvis.brain._call", side_effect=fake_call), patch("jarvis.brain.run_tool", side_effect=fake_tool):
+        result = answer(question, history())
+    contents = "\n".join(str(message.get("content", "")) for message in captured[0])
+    assert result == "France and Germany each have evidence above."
+    assert question.rstrip("?") in contents
+    assert "Capital of France" in contents and "Capital of Germany" in contents
+
+
+def test_planned_query_uses_existing_local_only_guard():
+    """Private mode does not execute the planner's internet tasks."""
+    question = "What are the capitals of France and Germany?"
+    with patch("jarvis.brain._call", return_value={"message": {"tool_calls": [], "content": "local-only answer"}}), patch("jarvis.brain.run_tool") as run:
+        result = answer(question, history(), private_mode=True)
+    run.assert_not_called()
+    assert result == "local-only answer"
+
+
+def test_sequential_search_rounds_are_aggregated():
+    """Searches issued in separate model rounds are merged in order."""
+    responses = [
+        {"message": {"tool_calls": [_search_call("first")], "content": ""}},
+        {"message": {"tool_calls": [_search_call("second")], "content": ""}},
+        {"message": {"tool_calls": [], "content": "I am not aware of real-time information."}},
+    ]
+    payloads = {"first": _search_rows({"title": "First result", "url": "https://example.test/first"}), "second": _search_rows({"title": "Second result", "url": "https://example.test/second"})}
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=lambda name, args: payloads[args["query"]]):
+        result = answer("Investigate first and second", history())
+    assert result.index("First result") < result.index("Second result")
+
+
+def test_search_aggregation_deduplicates_urls_and_missing_url_titles():
+    """URL duplicates and URL-less duplicate titles are removed stably."""
+    result = brain._merge_web_search_results([
+        _search_rows(
+            {"title": "Same URL", "url": "https://example.test/same"},
+            {"title": "No URL duplicate"},
+        ),
+        _search_rows(
+            {"title": "Same URL", "url": "https://example.test/same"},
+            {"title": "  No   URL duplicate  "},
+            {"title": "Distinct", "url": "https://example.test/distinct"},
+        ),
+    ])
+    assert result.count("https://example.test/same") == 1
+    assert result.count("No URL duplicate") == 1
+    assert result.index("Same URL") < result.index("Distinct")
+
+
+def test_failed_search_does_not_discard_successful_search():
+    """A failed search after a success leaves the successful result available."""
+    responses = [{"message": {"tool_calls": [_search_call("good"), _search_call("bad")], "content": ""}}, {"message": {"tool_calls": [], "content": "I cannot access real-time information."}}]
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=[_search_rows({"title": "Good result", "url": "https://example.test/good"}), "Web search failed. Please try again."]):
+        result = answer("Find good and bad", history())
+    assert "Good result" in result
+    assert "Web search failed" not in result
+
+
+def test_failed_search_before_successful_search_is_recoverable():
+    """A failed search before a success does not abort the tool batch."""
+    responses = [{"message": {"tool_calls": [_search_call("bad"), _search_call("good")], "content": ""}}, {"message": {"tool_calls": [], "content": "I cannot access real-time information."}}]
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=["Web search failed. Please try again.", _search_rows({"title": "Good result", "url": "https://example.test/good"})]):
+        result = answer("Find bad and good", history())
+    assert "Good result" in result
+    assert "Web search failed" not in result
+
+
+def test_malformed_search_payload_does_not_crash_aggregation():
+    """Malformed payloads are ignored when another search has valid rows."""
+    responses = [{"message": {"tool_calls": [_search_call("bad"), _search_call("good")], "content": ""}}, {"message": {"tool_calls": [], "content": "I cannot access real-time information."}}]
+    payloads = ["not json", _search_rows({"title": "Valid result", "url": "https://example.test/valid"})]
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", side_effect=payloads):
+        result = answer("Find bad and good", history())
+    assert "Valid result" in result
+
+
+def test_substantive_model_answer_is_preserved_after_searches():
+    """A substantive model answer is not replaced by raw search rows."""
+    responses = [
+        {"message": {"tool_calls": [], "content": "Python emphasizes readability; Java uses a more explicit class-based model."}},
+    ]
+    with patch("jarvis.brain._call", side_effect=responses), patch("jarvis.brain.run_tool", return_value=_search_rows({"title": "Raw result", "url": "https://example.test/raw"})):
+        result = answer("Explain Python and Java", history())
+    assert result == "Python emphasizes readability; Java uses a more explicit class-based model."
 
 def test_declined_confirmation_ends_turn_without_more_calls():
     """A declined action stops the model loop immediately."""
@@ -93,6 +382,17 @@ def test_search_retries_then_uses_wikipedia():
     assert [call.args[0] for call in run.call_args_list] == ["web_search", "web_search", "wikipedia_summary"]
 
 
+def test_search_attempt_logs_do_not_contain_query(caplog):
+    """Search fallback logs contain attempt metadata but no query text."""
+    secret = "private search query https://example.test/user"
+    with patch("jarvis.brain.run_tool", return_value="Web search failed: No results found"):
+        with caplog.at_level("INFO", logger="jarvis"):
+            brain._search_with_fallback(secret, {"query": secret, "max_results": 5}, {})
+    assert secret not in caplog.text
+    assert "search_attempt=1" in caplog.text
+    assert "search_attempt=wikipedia" in caplog.text
+
+
 def test_news_links_are_only_at_end_and_preserved():
     """News prose has source names while complete URLs stay in Links."""
     long_link = "https://news.google.com/rss/articles/" + "a" * 240
@@ -135,6 +435,53 @@ def test_private_history_is_excluded_from_gemini_messages(monkeypatch):
     with patch.object(brain.PROVIDER_MANAGER, "availability", return_value={"gemini": True, "ollama": True}), patch.object(brain.PROVIDER_MANAGER, "_provider", return_value=FakeProvider()):
         answer("hello", [{"role": "system", "content": "test"}, {"role": "user", "content": "secret", "private": True}], False)
     assert all(message.get("content") != "secret" for message in captured)
+
+
+def test_private_failed_search_history_entry_is_marked_private(monkeypatch):
+    """A private failed-search result is marked before it enters history."""
+    private_tools = set(brain.WEB_TOOLS)
+    private_tools.discard("web_search")
+    monkeypatch.setattr(brain, "WEB_TOOLS", private_tools)
+    history_data = history()
+    call = {"function": {"name": "web_search", "arguments": {"query": "secret"}}}
+    with patch("jarvis.brain._call", return_value={"message": {"tool_calls": [call], "content": ""}}), patch(
+        "jarvis.brain.run_tool", return_value="Web search failed: unavailable"
+    ):
+        answer("hello", history_data, True)
+    assert history_data[-1]["private"] is True
+
+
+def test_private_tool_result_history_entry_is_marked_private(monkeypatch):
+    """A private tool result retained after the round limit is marked private."""
+    history_data = history()
+    call = {"function": {"name": "take_screenshot", "arguments": {}}}
+    monkeypatch.setattr(brain, "MAX_TOOL_ROUNDS", 1)
+    with patch("jarvis.brain._call", return_value={"message": {"tool_calls": [call], "content": ""}}), patch(
+        "jarvis.brain.run_tool", return_value="Screenshot saved to workspace/screenshot.png"
+    ):
+        answer("take a screenshot", history_data, True)
+    assert history_data[-1]["private"] is True
+
+
+def test_normal_history_entries_remain_available_to_gemini(monkeypatch):
+    """Normal history entries continue to reach Gemini."""
+    captured = []
+
+    class FakeProvider:
+        """Capture messages passed to the provider."""
+        model = "fake"
+
+        def chat(self, messages, tools):
+            """Capture normal messages without making a network call."""
+            captured.extend(messages)
+            return brain.NormalizedResponse(text="answer")
+
+    monkeypatch.setattr(brain.config, "ROUTING_MODE", "gemini_first")
+    with patch.object(brain.PROVIDER_MANAGER, "availability", return_value={"gemini": True, "ollama": True}), patch.object(
+        brain.PROVIDER_MANAGER, "_provider", return_value=FakeProvider()
+    ):
+        answer("hello", [{"role": "system", "content": "test"}, {"role": "user", "content": "normal"}], False)
+    assert any(message.get("content") == "normal" for message in captured)
 
 
 def test_short_followup_reuses_pending_weather_tool():

@@ -1,22 +1,37 @@
 # Jarvis project rules
 
-## Goal
-A real-time personal assistant for Windows 11 that can talk (voice in/out), get live
-information from the internet, and control my computer safely.
+## Goal and implementation status
+JARVIS is a Windows 11 personal assistant with a terminal interface, hybrid Gemini
+and Ollama providers, free live-data tools, confirmed Windows actions, voice
+input/output, bounded process-local memory, SQLite task storage, and daily-planner
+modules.
+
+Implemented: the active model tool registry contains date/time, web search,
+webpage reading, weather, air quality, news, Wikipedia summaries, open website,
+open allowlisted application, and screenshot. Voice input/output and local task
+operations are present. Wake-word detection is implemented but disabled by
+default. Daily-planner storage and operations are implemented and tested, but are
+not yet routed as normal conversational requests. Task and planner functions are
+not registered as model tools.
+
+Deferred and not implemented: dashboard, Android, and specialized agents. Do not
+delete existing modules, dependencies, database structures, documentation, or
+tests for implemented or deferred work without asking first.
 
 ## Environment
 - Windows 11, PowerShell, VS Code. Project folder: D:\JARVIS. Python venv: D:\JARVIS\venv.
 - Python 3.14 (very new). If a package has no working wheel for it, STOP and tell me.
   Do not silently drop a feature. Suggest a free alternative, or tell me to create a
   Python 3.12 venv.
-- Brains: Google Gemini (free tier, model set in config) is the main provider; local
-  Ollama (llama3.2:3b) is the offline fallback. A rule-based router chooses between them.
-  Private mode uses Ollama only.
+- Brains: Google Gemini (free tier, model set in config) is the preferred online
+  provider; local Ollama (llama3.2:3b) is the offline fallback. A rule-based router
+  chooses between them. local_only routing and private mode use Ollama only.
 
 ## Cost and keys
-- EVERYTHING MUST BE FREE. Never enable billing, never use a paid plan, never use a
-  service that needs a credit card. Free-tier API keys are allowed only if I approve
-  them first (GEMINI_API_KEY is approved).
+- EVERYTHING MUST BE FREE. Every API and external service must have a free option.
+  Never enable billing, never use a paid plan, and never use a service that needs a
+  credit card. The existing free-tier Gemini key is allowed;
+  do not add another key, provider, account, or paid service without asking first.
 - Prefer free options with no key. If a feature needs a new key, account, database
   server, hardware, large download (over 500 MB), personal information, software
   outside the venv, or a permission change, STOP and ask me first.
@@ -48,6 +63,15 @@ information from the internet, and control my computer safely.
   invent. Include source names for web-based answers.
 - Never log message text, spoken text, or secrets. Log only metadata (tool name, provider,
   duration, success or failure, error type).
+
+## Terminal behavior
+- Startup tries voice mode first and falls back to typed input when voice is
+  unavailable. Voice mode can also be entered from the terminal.
+- Wake-word mode is opt-in and disabled by default.
+- Task requests are handled locally; task/planner operations must not send task
+  content to an AI provider. Planner functions are not yet connected to normal
+  conversational routing.
+- Empty input is ignored. Ctrl+C and EOF exit cleanly.
 
 ## Code rules
 - Small modules, one job each (llm, tools, voice, memory, config).

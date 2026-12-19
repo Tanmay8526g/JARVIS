@@ -13,8 +13,8 @@ def web_search(query: str, max_results: int = 5) -> str:
         limit = max(1, min(int(max_results), 10))
         rows = [{"title": r.get("title", ""), "snippet": r.get("body", ""), "url": r.get("href", "")} for r in DDGS(timeout=TIMEOUT).text(str(query), max_results=limit)]
         return json.dumps(rows, ensure_ascii=False) if rows else "No search results were found."
-    except Exception as error:
-        return f"Web search failed: {error}"
+    except Exception:
+        return "Web search failed. Please try again."
 
 def read_webpage(url: str) -> str:
     """Read bounded text from an HTTP(S) page."""
@@ -27,5 +27,5 @@ def read_webpage(url: str) -> str:
         for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
             tag.decompose()
         return short(" ".join(soup.get_text(" ", strip=True).split()))
-    except Exception as error:
-        return f"Webpage read failed: {error}"
+    except Exception:
+        return "Could not read the webpage. Please try again."
